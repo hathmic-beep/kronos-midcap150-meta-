@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KronOS Intraday Cockpit — ₹50L NAV &amp; Meta-Labeling</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #243044;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #38bdf8;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 16px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 10px; padding: 12px 16px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: #1e293b; border: 1px solid var(--border); cursor: pointer; user-select: none;
+    }
+    .badge.ok { color: var(--green); border-color: rgba(34, 197, 94, .4); }
+    .badge.warn { color: var(--amber); border-color: rgba(245, 158, 11, .4); }
+    .badge.err { color: var(--red); border-color: rgba(239, 68, 68, .4); }
+    button { border: none; padding: 7px 12px; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 12px; }
+    .btn-blue { background: var(--blue); color: #04101d; }
+    .btn-ghost { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
+    .btn-ghost.active { border-color: var(--blue); color: var(--blue); }
+    .btn-red { background: var(--red); color: #fff; }
+    .grid-kpi {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px; margin: 14px 0;
+    }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
+    .value { font-size: 20px; font-weight: 700; }
+    .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .grid-2 { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-bottom: 14px; }
+    @media (max-width: 920px) { .grid-2 { grid-template-columns: 1fr; } }
+    .bt-strip {
+      display: none; flex-wrap: wrap; gap: 16px; align-items: center;
+      padding: 10px 14px; margin-bottom: 14px; border-radius: 10px;
+      background: rgba(56, 189, 248, .08); border: 1px solid rgba(56, 189, 248, .3);
+      font-size: 12px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+    .modal-bg {
+      display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, .65);
+      align-items: center; justify-content: center; z-index: 50;
+    }
+    .modal { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; width: 340px; }
+    .modal label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    .modal input, .modal select {
+      width: 100%; padding: 8px; border-radius: 6px;
+      border: 1px solid var(--border); background: #0b0f17; color: var(--text);
+    }
+  </style>
+</head>
+<body>
+
+  <div class="topbar">
+    <div class="group">
+      <strong>KronOS Intraday Cockpit</strong>
+      <span class="badge ok" id="regimeBadge" onclick="cycleRegime()" title="Click to cycle regime">REGIME: TREND</span>
+      <span class="badge warn" id="wsBadge">WS: CONNECTING</span>
+      <span class="badge warn" id="modeBadge">MODE: PAPER</span>
+    </div>
+    <div class="group">
+      <span style="font-size:12px;color:var(--muted);" id="heartbeat">Last sync: --</span>
+      <button class="btn-blue" id="toggleBtn" onclick="toggleWorker()">Pause</button>
+      <button class="btn-ghost" onclick="openSettings()">Settings</button>
+      <button class="btn-red" onclick="killSwitch()">KILL SWITCH</button>
+    </div>
+  </div>
+
+  <div class="bt-strip" id="btStrip">
+    <strong>5-Year Walk-Forward OOS</strong>
+    <span id="btPeriod">--</span>
+    <span id="btCagr">CAGR: --</span>
+    <span id="btDd">Max DD: --</span>
+    <span id="btPf">Profit Factor: --</span>
+  </div>
+
+  <div class="grid-kpi">
+    <div class="card">
+      <div class="label">Starting Capital</div>
+      <div class="value" id="capVal">₹50,00,000</div>
+      <div class="sub" id="equityVal">Equity: ₹50,00,000</div>
+    </div>
+    <div class="card">
+      <div class="label">Live NAV (Base 100)</div>
+      <div class="value pos" id="navVal">100.0000</div>
+      <div class="sub" id="retVal">+0.000% today</div>
+    </div>
+    <div class="card">
+      <div class="label">Day Net P&amp;L</div>
+      <div class="value pos" id="pnlVal">₹0</div>
+      <div class="sub" id="pnlBreak">Real: ₹0 | Unreal: ₹0</div>
+    </div>
+    <div class="card">
+      <div class="label">Meta-Filter Pass Rate</div>
+      <div class="value" id="passVal">0.0%</div>
+      <div class="sub" id="threshSub">Min p: 0.58</div>
+    </div>
+    <div class="card">
+      <div class="label">Open Positions</div>
+      <div class="value" id="openVal">0</div>
+      <div class="sub" id="riskVal">Loss Limit Left: ₹1,00,000</div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="chart-head">
+        <strong>NAV &amp; Equity Curve</strong>
+        <div class="group">
+          <button class="btn-blue" id="btnNavMode" onclick="setChartMode('nav')">NAV (100)</button>
+          <button class="btn-ghost" id="btnPnlMode" onclick="setChartMode('pnl')">₹ P&amp;L</button>
+        </div>
+      </div>
+      <canvas id="mainChart" height="110"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="chart-head"><strong>Active Positions</strong></div>
+      <table>
+        <thead>
+          <tr><th>Symbol</th><th>Qty</th><th>LTP</th><th>P&amp;L</th><th></th></tr>
+        </thead>
+        <tbody id="posBody">
+          <tr><td colspan="5" style="color:var(--muted);">No open positions</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="chart-head">
+      <strong>Live Meta-Labeling Signal Queue</strong>
+      <div class="group">
+        <button class="btn-ghost active" id="fltAll" onclick="setFilter('all')">All</button>
+        <button class="btn-ghost" id="fltTaken" onclick="setFilter('taken')">Taken</button>
+        <button class="btn-ghost" id="fltVetoed" onclick="setFilter('vetoed')">Vetoed</button>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Time</th><th>Symbol</th><th>Setup</th><th>Meta Prob (p)</th><th>Decision</th><th>Filter Reason</th></tr>
+      </thead>
+      <tbody id="sigBody">
+        <tr><td colspan="6" style="color:var(--muted);">Waiting for backend stream...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="modal-bg" id="settingsModal">
+    <div class="modal">
+      <h3 style="margin:0 0 8px;">Engine Settings</h3>
+      <label>Starting Capital (₹)</label>
+      <input type="number" id="inCap" value="5000000" />
+      <label>Risk per Trade (%)</label>
+      <input type="number" step="0.1" id="inRisk" value="0.5" />
+      <label>Max Daily Loss (%)</label>
+      <input type="number" step="0.1" id="inMaxLoss" value="2.0" />
+      <label>Meta-Labeling Threshold (0.1–0.95)</label>
+      <input type="number" step="0.01" id="inThresh" value="0.58" />
+      <label>Mode</label>
+      <select id="inMode">
+        <option value="PAPER">PAPER</option>
+        <option value="LIVE">LIVE</option>
+      </select>
+      <div class="group" style="justify-content:flex-end;margin-top:14px;">
+        <button class="btn-ghost" onclick="closeSettings()">Cancel</button>
+        <button class="btn-blue" onclick="saveSettings()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let chartMode = "nav";
+    let sigFilter = "all";
+    let latestState = null;
+    let isStaticMode = false;
+
+    const fmtINR = n => "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+
+    const ctx = document.getElementById("mainChart").getContext("2d");
+    const chart = new Chart(ctx, {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [{
+          label: "NAV",
+          data: [],
+          borderColor: "#22c55e",
+          borderWidth: 2,
+          tension: 0.25,
+          pointRadius: 0
+        }]
+      },
+      options: {
+        responsive: true,
+        animation: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { ticks: { color: "#8b9bb4", maxTicksLimit: 8 }, grid: { color: "#1e293b" } },
+          y: { ticks: { color: "#8b9bb4" }, grid: { color: "#1e293b" } }
+        }
+      }
+    });
+
+    function setChartMode(m) {
+      chartMode = m;
+      document.getElementById("btnNavMode").className = m === "nav" ? "btn-blue" : "btn-ghost";
+      document.getElementById("btnPnlMode").className = m === "pnl" ? "btn-blue" : "btn-ghost";
+      if (latestState) render(latestState);
+    }
+
+    function setFilter(f) {
+      sigFilter = f;
+      document.getElementById("fltAll").className = f === "all" ? "btn-ghost active" : "btn-ghost";
+      document.getElementById("fltTaken").className = f === "taken" ? "btn-ghost active" : "btn-ghost";
+      document.getElementById("fltVetoed").className = f === "vetoed" ? "btn-ghost active" : "btn-ghost";
+      if (latestState) render(latestState);
+    }
+
+    function render(s) {
+      latestState = s;
+      const m = s.metrics;
+      const cap = m.starting_capital || 5000000;
+      const nav = m.nav ?? 100;
+      const pnl = m.day_pnl ?? 0;
+
+      document.getElementById("heartbeat").textContent = "Last sync: " + (s.updated_at || "--");
+      document.getElementById("regimeBadge").textContent = "REGIME: " + (s.regime || "TREND");
+      document.getElementById("modeBadge").textContent = "MODE: " + (s.config?.mode || "PAPER");
+      document.getElementById("toggleBtn").textContent = s.running ? "Pause" : "Resume";
+
+      document.getElementById("capVal").textContent = fmtINR(cap);
+      document.getElementById("equityVal").textContent = "Equity: " + fmtINR(m.equity ?? cap);
+      document.getElementById("navVal").textContent = Number(nav).toFixed(4);
+      document.getElementById("navVal").className = "value " + (nav >= 100 ? "pos" : "neg");
+      const retPct = Number(m.return_pct ?? 0);
+      document.getElementById("retVal").textContent = `${retPct >= 0 ? "+" : ""}${retPct.toFixed(3)}% ${isStaticMode ? "OOS" : "today"}`;
+
+      document.getElementById("pnlVal").textContent = fmtINR(pnl);
+      document.getElementById("pnlVal").className = "value " + (pnl >= 0 ? "pos" : "neg");
+      document.getElementById("pnlBreak").textContent = `Real: ${fmtINR(m.realized_pnl)} | Unreal: ${fmtINR(m.unrealized_pnl)}`;
+      document.getElementById("passVal").textContent = (m.pass_rate ?? 0) + "%";
+      document.getElementById("threshSub").textContent = "Min p: " + Number(s.config?.meta_threshold ?? 0.58).toFixed(2);
+      document.getElementById("openVal").textContent = m.open_positions ?? 0;
+      document.getElementById("riskVal").textContent = "Loss Limit Left: " + fmtINR(m.risk_left);
+
+      const history = s.nav_history || [];
+      chart.data.labels = history.map(h => h.time);
+      chart.data.datasets[0].data = history.map(h => chartMode === "nav" ? h.nav : h.pnl);
+      chart.data.datasets[0].borderColor = pnl >= 0 ? "#22c55e" : "#ef4444";
+      chart.update();
+
+      const pos = s.positions || [];
+      document.getElementById("posBody").innerHTML = pos.length
+        ? pos.map(p => `
+            <tr>
+              <td><strong>${p.symbol}</strong></td>
+              <td>${p.qty}</td>
+              <td>${Number(p.ltp).toFixed(2)}</td>
+              <td class="${p.pnl >= 0 ? "pos" : "neg"}">${fmtINR(p.pnl)}</td>
+              <td><button class="btn-ghost" onclick="closePos(${p.id})">Exit</button></td>
+            </tr>`).join("")
+        : `<tr><td colspan="5" style="color:var(--muted);">No open positions</td></tr>`;
+
+      const sigs = (s.signals || []).filter(x =>
+        sigFilter === "all" || (sigFilter === "taken" ? x.taken : !x.taken)
+      );
+      document.getElementById("sigBody").innerHTML = sigs.length
+        ? sigs.map(x => `
+            <tr>
+              <td>${x.time}</td>
+              <td><strong>${x.symbol}</strong></td>
+              <td>${x.setup}</td>
+              <td>${(Number(x.meta_prob) * 100).toFixed(1)}%</td>
+              <td class="${x.taken ? "pos" : "neg"}">${x.taken ? "TAKEN" : "VETOED"}</td>
+              <td style="color:var(--muted);">${x.reason}</td>
+            </tr>`).join("")
+        : `<tr><td colspan="6" style="color:var(--muted);">No signals matching filter</td></tr>`;
+    }
+
+    async function loadPagesFallback() {
+      isStaticMode = true;
+      const b = document.getElementById("wsBadge");
+      b.textContent = "MODE: PAGES SNAPSHOT";
+      b.className = "badge warn";
+
+      try {
+        const [btRes, stRes] = await Promise.all([
+          fetch("./backtest_5y.json?t=" + Date.now()),
+          fetch("./status.json?t=" + Date.now()),
+        ]);
+        const bt = btRes.ok ? await btRes.json() : null;
+        const st = stRes.ok ? await stRes.json() : null;
+        if (!bt) return;
+
+        const strip = document.getElementById("btStrip");
+        strip.style.display = "flex";
+        document.getElementById("btPeriod").textContent = bt.period || "5Y";
+        document.getElementById("btCagr").textContent = `CAGR: ${bt.cagr_pct ?? "--"}%`;
+        document.getElementById("btDd").textContent = `Max DD: ${bt.max_drawdown_pct ?? "--"}%`;
+        document.getElementById("btPf").textContent = `Profit Factor: ${bt.profit_factor ?? "--"}`;
+
+        const cap = bt.initial_capital ?? 5000000;
+        const eq = bt.final_equity ?? cap;
+        const nav = bt.final_nav ?? 100.0;
+
+        render({
+          updated_at: st?.checked_utc ? st.checked_utc.slice(11, 19) + " UTC" : "5Y BACKTEST",
+          running: false,
+          killed: false,
+          regime: "WALK-FWD OOS",
+          upstox_auth_ok: true,
+          config: {
+            starting_capital: cap,
+            risk_per_trade_pct: 0.01,
+            max_daily_loss_pct: 0.02,
+            meta_threshold: 0.56,
+            mode: "BACKTEST-5Y",
+          },
+          metrics: {
+            starting_capital: cap,
+            equity: eq,
+            nav: nav,
+            return_pct: nav - 100.0,
+            day_pnl: eq - cap,
+            realized_pnl: eq - cap,
+            unrealized_pnl: 0,
+            risk_left: cap * 0.02,
+            max_loss: cap * 0.02,
+            pass_rate: bt.total_oos_signals
+              ? Number(((bt.trades_taken / bt.total_oos_signals) * 100).toFixed(1))
+              : 0,
+            open_positions: 0,
+          },
+          signals: (bt.trades || []).slice(-25).reverse().map((t, i) => ({
+            id: i + 1,
+            time: t.date,
+            symbol: t.symbol,
+            instrument: "EQ",
+            setup: "20D Breakout (5Y)",
+            meta_prob: t.meta_prob,
+            regime: "OOS",
+            taken: true,
+            reason: `Alloc ${fmtINR(t.alloc)} | Ret ${t.ret_pct}%`,
+          })),
+          positions: [],
+          nav_history: (bt.nav_series || []).map(p => ({
+            time: p.date,
+            equity: p.equity,
+            pnl: p.equity - cap,
+            nav: p.nav,
+          })),
+        });
+      } catch (err) {
+        console.warn("Pages fallback unavailable:", err);
+      }
+    }
+
+    function connectWS() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws/live`);
+      ws.onopen = () => {
+        const b = document.getElementById("wsBadge");
+        b.textContent = "WS: LIVE";
+        b.className = "badge ok";
+      };
+      ws.onmessage = e => render(JSON.parse(e.data));
+      ws.onclose = () => {
+        const b = document.getElementById("wsBadge");
+        b.textContent = "WS: RECONNECTING";
+        b.className = "badge err";
+        setTimeout(connectWS, 2000);
+      };
+    }
+
+    async function cycleRegime() {
+      if (isStaticMode) return;
+      await fetch("/api/regime", { method: "POST" });
+    }
+    async function toggleWorker() {
+      if (isStaticMode) return;
+      await fetch("/api/toggle", { method: "POST" });
+    }
+    async function closePos(id) {
+      if (isStaticMode) return;
+      await fetch(`/api/positions/${id}/close`, { method: "POST" });
+    }
+    async function killSwitch() {
+      if (isStaticMode) return alert("Kill switch is disabled in static Pages snapshot mode.");
+      if (confirm("Halt new entries and flatten all intraday positions?")) {
+        await fetch("/api/kill-switch", { method: "POST" });
+      }
+    }
+
+    function openSettings() {
+      if (latestState) {
+        document.getElementById("inCap").value = latestState.config.starting_capital;
+        document.getElementById("inRisk").value = (latestState.config.risk_per_trade_pct * 100).toFixed(2);
+        document.getElementById("inMaxLoss").value = (latestState.config.max_daily_loss_pct * 100).toFixed(2);
+        document.getElementById("inThresh").value = latestState.config.meta_threshold;
+        document.getElementById("inMode").value = latestState.config.mode;
+      }
+      document.getElementById("settingsModal").style.display = "flex";
+    }
+    function closeSettings() { document.getElementById("settingsModal").style.display = "none"; }
+    async function saveSettings() {
+      if (!isStaticMode) {
+        await fetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            starting_capital: Number(document.getElementById("inCap").value),
+            risk_per_trade_pct: Number(document.getElementById("inRisk").value) / 100,
+            max_daily_loss_pct: Number(document.getElementById("inMaxLoss").value) / 100,
+            meta_threshold: Number(document.getElementById("inThresh").value),
+            mode: document.getElementById("inMode").value
+          })
+        });
+      }
+      closeSettings();
+    }
+
+    if (location.hostname.endsWith("github.io") || location.protocol === "file:") {
+      loadPagesFallback();
+    } else {
+      connectWS();
+    }
+  </script>
+</body>
+</html>
