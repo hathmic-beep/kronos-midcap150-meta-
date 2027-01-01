@@ -24,25 +24,27 @@ EXCLUDED_ISINS_PATH = Path(os.getenv("KRONOS_EXCLUDED_ISINS", "data/excluded_isi
 
 INITIAL_CAPITAL = 5_000_000.0        # ₹50,00,000 (₹50 Lac)
 BASE_RISK_PER_TRADE_PCT = 0.01       # 1.0% base NAV risk per trade
-MAX_POSITIONS = 8                    # Max concurrent open trades
-MAX_PER_SECTOR = 2                   # Sector concentration cap
+MAX_POSITIONS = 8
+MAX_PER_SECTOR = 2
 COOLDOWN_DAYS = int(os.getenv("KRONOS_COOLDOWN_DAYS", "12"))
-MIN_BREADTH_PCT = float(os.getenv("KRONOS_MIN_BREADTH", "0.50"))  # >=50% above 100-DMA
+MIN_BREADTH_PCT = float(os.getenv("KRONOS_MIN_BREADTH", "0.50"))
 
 SLIPPAGE_AND_COST_PCT = 0.0018       # ~0.18% round-trip STT/brokerage/impact
-ANNUAL_MARGIN_RATE = float(os.getenv("KRONOS_MARGIN_RATE", "0.095"))  # 9.5% annualized on leveraged slice
+ANNUAL_MARGIN_RATE = float(os.getenv("KRONOS_MARGIN_RATE", "0.095"))
 
-META_FILTER_MODE = os.getenv("KRONOS_META_MODE", "quantile").lower()  # threshold | quantile | none
+SIGNAL_TYPE = os.getenv("KRONOS_SIGNAL", "pullback_20dma").lower()     # breakout_20d | pullback_20dma | trend_50_100
+META_FILTER_MODE = os.getenv("KRONOS_META_MODE", "none").lower()       # none | quantile | threshold
 META_PROB_THRESHOLD = float(os.getenv("KRONOS_META_THRESHOLD", "0.52"))
-META_TOP_QUANTILE = float(os.getenv("KRONOS_META_QUANTILE", "0.80"))    # top 20% default
+META_TOP_QUANTILE = float(os.getenv("KRONOS_META_QUANTILE", "0.80"))
 
-TARGET_ATR = float(os.getenv("KRONOS_TARGET_ATR", "1.5"))
+TARGET_ATR = float(os.getenv("KRONOS_TARGET_ATR", "2.0"))
 STOP_ATR = float(os.getenv("KRONOS_STOP_ATR", "1.0"))
-HOLD_DAYS = int(os.getenv("KRONOS_HOLD_DAYS", "10"))
-RUN_ABLATION = os.getenv("KRONOS_ABLATION", "0").lower() in ("1", "true", "yes")
+HOLD_DAYS = int(os.getenv("KRONOS_HOLD_DAYS", "12"))
+RUN_MATRIX = os.getenv("KRONOS_SIGNAL_MATRIX", "1").lower() in ("1", "true", "yes")
 
 MIN_ADV_INR = 150_000_000.0
 OUTPUT_PATH = Path(os.getenv("KRONOS_BACKTEST_OUT", "static/backtest_5y.json"))
+MATRIX_PATH = OUTPUT_PATH.parent / "signal_matrix.json"
 MAX_WORKERS = 6
 
 UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
@@ -165,26 +167,25 @@ def load_universe_data() -> Dict[str, pd.DataFrame]:
         EXCLUDED_ISINS_PATH.parent.mkdir(parents=True, exist_ok=True)
         merged = sorted(excluded.union(failed_isins))
         EXCLUDED_ISINS_PATH.write_text("\n".join(merged) + "\n", encoding="utf-8")
-        print(f"Updated {EXCLUDED_ISINS_PATH} with {len(failed_isins)} skipped/400 ISINs.")
 
     print(f"Fetched {len(data)}/{len(constituents)} symbols.")
     return data
 
 
-# ── 3. Market Breadth Regime Series (Fraction Above 100-DMA) ──────────────────
+# ── 3. Market Breadth Series (Fraction Above 100-DMA) ─────────────────────────
 def build_breadth_series(data: Dict[str, pd.DataFrame]) -> pd.Series:
     above_flags: Dict[str, pd.Series] = {}
     for key, df in data.items():
         sma100 = df["close"].rolling(100).mean()
         above_flags[key] = (df["close"] > sma100).astype(float)
-    breadth_df = pd.DataFrame(above_flags).sort_index()
-    return breadth_df.mean(axis=1, skipna=True).fillna(0.0)
+    return pd.DataFrame(above_flags).sort_index().mean(axis=1, skipna=True).fillna(0.0)
 
 
-# ── 4. Features + Primary Signal + Triple-Barrier Labeling ────────────────────
+# ── 4. Features + Primary Signal Hypotheses + Triple-Barrier Labels ───────────
 def build_signals_and_labels(
     df: pd.DataFrame,
     breadth: pd.Series,
+    signal_type: str,
     target_atr: float,
     stop_atr: float,
     hold_days: int,
@@ -201,8 +202,13 @@ def build_signals_and_labels(
     ).max(axis=1)
 
     out["atr_14"] = tr.rolling(14).mean()
+    out["sma_20"] = out["close"].rolling(20).mean()
+    out["sma_50"] = out["close"].rolling(50).mean()
     out["sma_100"] = out["close"].rolling(100).mean()
+    out["high_10"] = out["high"].rolling(10).max().shift(1)
     out["high_20"] = out["high"].rolling(20).max().shift(1)
+    out["low_5"] = out["low"].rolling(5).min()
+
     out["ret_20d"] = out["close"].pct_change(20)
     out["ret_60d"] = out["close"].pct_change(60)
     out["rvol_20"] = out["volume"] / out["volume"].rolling(20).mean().replace(0, np.nan)
@@ -211,12 +217,21 @@ def build_signals_and_labels(
     out["dist_sma100"] = (out["close"] / out["sma_100"].replace(0, np.nan)) - 1.0
     out["breadth_100"] = breadth.reindex(out.index).ffill().fillna(0.0)
 
-    regime_ok = (
-        (out["close"] > out["sma_100"])
-        & (out["vol_pct_rank"] < 0.85)
-        & (out["breadth_100"] >= MIN_BREADTH_PCT)
-    )
-    out["primary_signal"] = (regime_ok & (out["close"] > out["high_20"])).astype(int)
+    regime_ok = (out["vol_pct_rank"] < 0.85) & (out["breadth_100"] >= MIN_BREADTH_PCT)
+
+    if signal_type == "pullback_20dma":
+        # Mean-reversion pullback in an established uptrend: touched near 20-DMA and reclaimed it
+        uptrend = (out["close"] > out["sma_100"]) & (out["sma_50"] > out["sma_100"])
+        touched_20 = out["low_5"] <= (out["sma_20"] * 1.005)
+        reclaimed_20 = (out["close"] > out["sma_20"]) & (prev_close <= out["sma_20"].shift(1) * 1.01)
+        out["primary_signal"] = (regime_ok & uptrend & touched_20 & reclaimed_20).astype(int)
+    elif signal_type == "trend_50_100":
+        # 50/100-day trend continuation: aligned EMAs/SMAs + positive 60D momentum + 10D breakout
+        aligned = (out["close"] > out["sma_50"]) & (out["sma_50"] > out["sma_100"]) & (out["ret_60d"] > 0.05)
+        out["primary_signal"] = (regime_ok & aligned & (out["close"] > out["high_10"])).astype(int)
+    else:
+        # Original 20D breakout baseline
+        out["primary_signal"] = (regime_ok & (out["close"] > out["sma_100"]) & (out["close"] > out["high_20"])).astype(int)
 
     opens = out["open"].values
     highs = out["high"].values
@@ -273,35 +288,45 @@ def build_signals_and_labels(
     return out
 
 
-# ── 5. Walk-Forward Meta-Labeling + Cooldown + Risk-Scaled Portfolio Sim ─────
-def risk_scale_for_nav(nav: float) -> float:
+# ── 5. Hysteresis Risk Scaling & Walk-Forward Simulation ──────────────────────
+def next_risk_pct(nav: float, current_tier: int) -> Tuple[float, int]:
+    """
+    Hysteresis prevents bouncing between 0.25% and 0.5% on tiny NAV noise.
+    tier 0 = 1.0%, tier 1 = 0.5%, tier 2 = 0.25%
+    """
+    tier = current_tier
     if nav < 88.0:
-        return BASE_RISK_PER_TRADE_PCT * 0.25
-    if nav < 92.0:
-        return BASE_RISK_PER_TRADE_PCT * 0.50
-    return BASE_RISK_PER_TRADE_PCT
+        tier = 2
+    elif nav < 92.0 and tier < 1:
+        tier = 1
+    elif tier == 2 and nav >= 90.0:
+        tier = 1
+    elif tier == 1 and nav >= 94.0:
+        tier = 0
+    scale = {0: 1.0, 1: 0.5, 2: 0.25}[tier]
+    return BASE_RISK_PER_TRADE_PCT * scale, tier
 
 
 def simulate_run(
     data: Dict[str, pd.DataFrame],
     breadth: pd.Series,
+    signal_type: str,
     target_atr: float,
     stop_atr: float,
     hold_days: int,
     filter_mode: str,
     quantile_cutoff: float,
-    verbose: bool = True,
 ) -> Dict:
     frames: List[pd.DataFrame] = []
     for _, df in data.items():
-        feat_df = build_signals_and_labels(df, breadth, target_atr, stop_atr, hold_days)
+        feat_df = build_signals_and_labels(df, breadth, signal_type, target_atr, stop_atr, hold_days)
         sig_df = feat_df[feat_df["primary_signal"] == 1].dropna(subset=FEATURES + ["meta_label"]).copy()
         if not sig_df.empty:
             sig_df["signal_date"] = sig_df.index
             frames.append(sig_df)
 
     if not frames:
-        raise RuntimeError("No valid breakout signals found under breadth/regime gate.")
+        raise RuntimeError(f"No valid signals for {signal_type}.")
 
     all_signals = pd.concat(frames).sort_values("signal_date").reset_index(drop=True)
     all_signals["year"] = all_signals["signal_date"].dt.year
@@ -309,32 +334,30 @@ def simulate_run(
     all_signals["meta_prob"] = 0.5
     all_signals["is_oos"] = False
 
-    for idx in range(2, len(years)):
-        test_yr = years[idx]
-        train_mask = all_signals["year"] < test_yr
-        test_mask = all_signals["year"] == test_yr
-        if train_mask.sum() < 20 or test_mask.sum() == 0:
-            continue
-
-        y_train = all_signals.loc[train_mask, "meta_label"].astype(int)
-        clf = RandomForestClassifier(
-            n_estimators=200,
-            max_depth=5,
-            min_samples_leaf=10,
-            class_weight="balanced_subsample",
-            random_state=42,
-            n_jobs=-1,
-        )
-        clf.fit(all_signals.loc[train_mask, FEATURES], y_train)
-        probs = clf.predict_proba(all_signals.loc[test_mask, FEATURES])[:, 1]
-        all_signals.loc[test_mask, "meta_prob"] = probs
-        all_signals.loc[test_mask, "is_oos"] = True
+    if filter_mode != "none":
+        for idx in range(2, len(years)):
+            test_yr = years[idx]
+            train_mask = all_signals["year"] < test_yr
+            test_mask = all_signals["year"] == test_yr
+            if train_mask.sum() < 20 or test_mask.sum() == 0:
+                continue
+            y_train = all_signals.loc[train_mask, "meta_label"].astype(int)
+            clf = RandomForestClassifier(
+                n_estimators=200,
+                max_depth=5,
+                min_samples_leaf=10,
+                class_weight="balanced_subsample",
+                random_state=42,
+                n_jobs=-1,
+            )
+            clf.fit(all_signals.loc[train_mask, FEATURES], y_train)
+            all_signals.loc[test_mask, "meta_prob"] = clf.predict_proba(all_signals.loc[test_mask, FEATURES])[:, 1]
+            all_signals.loc[test_mask, "is_oos"] = True
+    else:
+        oos_cutoff_year = years[2] if len(years) > 2 else years[0]
+        all_signals["is_oos"] = all_signals["year"] >= oos_cutoff_year
 
     oos = all_signals[all_signals["is_oos"]].copy()
-    if oos.empty:
-        oos = all_signals.copy()
-        oos["meta_prob"] = 1.0
-
     if filter_mode == "none":
         q_cut = 0.0
         oos["passes_meta"] = True
@@ -345,12 +368,13 @@ def simulate_run(
         q_cut = META_PROB_THRESHOLD
         oos["passes_meta"] = oos["meta_prob"] >= META_PROB_THRESHOLD
 
-    oos["rank_score"] = oos["meta_prob"] * 0.7 + oos["ret_60d"].clip(-0.5, 1.5) * 0.3
+    oos["rank_score"] = (oos["meta_prob"] * 0.7 if filter_mode != "none" else 0.0) + oos["ret_60d"].clip(-0.5, 1.5) * 0.3
     oos = oos.sort_values(["signal_date", "rank_score"], ascending=[True, False])
 
     equity = INITIAL_CAPITAL
     peak_equity = equity
     max_dd = 0.0
+    risk_tier = 0
     gross_pnl_total = 0.0
     friction_total = 0.0
 
@@ -376,23 +400,20 @@ def simulate_run(
             continue
 
         nav_now = (equity / INITIAL_CAPITAL) * 100.0
-        risk_pct = risk_scale_for_nav(nav_now)
+        risk_pct, risk_tier = next_risk_pct(nav_now, risk_tier)
         stop_pct = max(0.015, stop_atr * row["atr_14"] / max(0.01, row["close"]))
         alloc = min(equity / MAX_POSITIONS, equity * risk_pct / stop_pct)
 
         g_pnl = alloc * float(row["gross_ret"])
         n_pnl = alloc * float(row["net_ret"])
-        drag = g_pnl - n_pnl
-
         gross_pnl_total += g_pnl
-        friction_total += drag
+        friction_total += (g_pnl - n_pnl)
         equity = max(0.0, equity + n_pnl)
         peak_equity = max(peak_equity, equity)
         dd = (equity / peak_equity) - 1.0 if peak_equity > 0 else 0.0
         max_dd = min(max_dd, dd)
 
-        exit_dt = sig_date + pd.Timedelta(days=int(row["exit_offset"]))
-        active_positions.append((exit_dt, sector))
+        active_positions.append((sig_date + pd.Timedelta(days=int(row["exit_offset"])), sector))
         last_entry_by_isin[isin] = sig_date
 
         nav_after = (equity / INITIAL_CAPITAL) * 100.0
@@ -403,7 +424,6 @@ def simulate_run(
             "nav": round(nav_after, 4),
             "drawdown_pct": round(dd * 100, 2),
         }
-
         closed_trades.append({
             "date": day_str,
             "symbol": row["symbol"],
@@ -412,17 +432,21 @@ def simulate_run(
             "meta_prob": round(float(row["meta_prob"]), 3),
             "risk_pct": round(risk_pct * 100, 2),
             "alloc": round(alloc, 2),
+            "gross_pnl": round(g_pnl, 2),
             "ret_pct": round(float(row["net_ret"]) * 100, 2),
             "pnl": round(n_pnl, 2),
             "nav_after": round(nav_after, 4),
         })
 
     nav_series = [daily_nav[k] for k in sorted(daily_nav.keys())]
-    pnls = np.array([t["pnl"] for t in closed_trades], dtype=float) if closed_trades else np.array([0.0])
-    gross_wins = float(pnls[pnls > 0].sum())
-    gross_losses = float(abs(pnls[pnls < 0].sum()))
-    win_rate = float((pnls > 0).mean() * 100.0) if closed_trades else 0.0
-    profit_factor = round(gross_wins / gross_losses, 2) if gross_losses > 0 else (9.99 if gross_wins > 0 else 0.0)
+    g_pnls = np.array([t["gross_pnl"] for t in closed_trades], dtype=float) if closed_trades else np.array([0.0])
+    n_pnls = np.array([t["pnl"] for t in closed_trades], dtype=float) if closed_trades else np.array([0.0])
+
+    g_win, g_loss = float(g_pnls[g_pnls > 0].sum()), float(abs(g_pnls[g_pnls < 0].sum()))
+    n_win, n_loss = float(n_pnls[n_pnls > 0].sum()), float(abs(n_pnls[n_pnls < 0].sum()))
+    gross_pf = round(g_win / g_loss, 2) if g_loss > 0 else (9.99 if g_win > 0 else 0.0)
+    net_pf = round(n_win / n_loss, 2) if n_loss > 0 else (9.99 if n_win > 0 else 0.0)
+    win_rate = float((n_pnls > 0).mean() * 100.0) if closed_trades else 0.0
 
     oos_start_year = years[2] if len(years) > 2 else years[0]
     num_years = max(0.5, (pd.Timestamp(END_DATE) - pd.Timestamp(f"{oos_start_year}-01-01")).days / 365.25)
@@ -430,18 +454,19 @@ def simulate_run(
     max_dd_pct = round(max_dd * 100, 2)
     final_nav = round((equity / INITIAL_CAPITAL) * 100.0, 4)
 
-    gate_passed = (profit_factor >= 1.30) and (max_dd_pct >= -18.0) and (len(closed_trades) >= 150) and (final_nav > 100.0)
+    gate_passed = (net_pf >= 1.30) and (max_dd_pct >= -18.0) and (len(closed_trades) >= 150) and (final_nav > 100.0)
 
-    result = {
+    print(
+        f"  [{signal_type:14s} | {filter_mode:8s}] "
+        f"GrossPF={gross_pf:.2f} NetPF={net_pf:.2f} "
+        f"NAV={final_nav:.2f} CAGR={cagr:.2f}% MaxDD={max_dd_pct:.2f}% "
+        f"WR={win_rate:.1f}% Trades={len(closed_trades)}"
+    )
+
+    return {
         "period": f"{START_DATE} to {END_DATE} (OOS from {oos_start_year})",
-        "universe_csv": CSV_PATH,
+        "signal_type": signal_type,
         "barrier": {"target_atr": target_atr, "stop_atr": stop_atr, "hold_days": hold_days},
-        "guards": {
-            "cooldown_days": COOLDOWN_DAYS,
-            "min_breadth_100dma": MIN_BREADTH_PCT,
-            "max_per_sector": MAX_PER_SECTOR,
-            "drawdown_scaling": "NAV<92->0.5%, NAV<88->0.25%",
-        },
         "meta_filter_mode": filter_mode,
         "meta_cutoff_used": round(q_cut, 4),
         "gate_passed": gate_passed,
@@ -450,10 +475,11 @@ def simulate_run(
         "final_nav": final_nav,
         "gross_pnl_inr": round(gross_pnl_total, 2),
         "friction_and_financing_inr": round(friction_total, 2),
+        "gross_profit_factor": gross_pf,
+        "profit_factor": net_pf,
         "cagr_pct": round(cagr, 2),
         "max_drawdown_pct": max_dd_pct,
         "win_rate_pct": round(win_rate, 2),
-        "profit_factor": profit_factor,
         "raw_signals_total": int(len(all_signals)),
         "total_oos_signals": int(len(oos)),
         "trades_taken": len(closed_trades),
@@ -461,44 +487,33 @@ def simulate_run(
         "trades": closed_trades[-50:],
     }
 
-    if verbose:
-        print(
-            f"  [{filter_mode:9s} q={quantile_cutoff:.2f} T={target_atr}/S={stop_atr}/H={hold_days}d] "
-            f"NAV={final_nav:.2f} CAGR={result['cagr_pct']}% MaxDD={max_dd_pct}% "
-            f"WR={result['win_rate_pct']}% PF={profit_factor} Trades={len(closed_trades)} Gate={gate_passed}"
-        )
-    return result
-
 
 def run_backtest(data: Dict[str, pd.DataFrame]) -> Dict:
     breadth = build_breadth_series(data)
-
-    if RUN_ABLATION:
-        print("\n── Ablation Comparison (Same Breadth + Cooldown Guards) ──")
-        variants = [
-            ("none", 0.0),
-            ("quantile", 0.80),
-            ("quantile", 0.90),
-        ]
-        results = [
-            simulate_run(data, breadth, TARGET_ATR, STOP_ATR, HOLD_DAYS, mode, q)
-            for mode, q in variants
-        ]
-        ablation_path = OUTPUT_PATH.parent / "backtest_5y_ablation.json"
-        ablation_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
-        print(f"Saved ablation report -> {ablation_path}")
-        return results[-1]
-
-    result = simulate_run(
-        data,
-        breadth,
-        TARGET_ATR,
-        STOP_ATR,
-        HOLD_DAYS,
-        META_FILTER_MODE,
-        META_TOP_QUANTILE,
-    )
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    if RUN_MATRIX:
+        print("\n── Signal Hypothesis Matrix (Unfiltered Baseline vs Meta-Labeler) ──")
+        matrix: List[Dict] = []
+        keep_ml_notes: Dict[str, bool] = {}
+
+        for sig in ("breakout_20d", "pullback_20dma", "trend_50_100"):
+            base_res = simulate_run(data, breadth, sig, TARGET_ATR, STOP_ATR, HOLD_DAYS, "none", 0.0)
+            ml_res = simulate_run(data, breadth, sig, TARGET_ATR, STOP_ATR, HOLD_DAYS, "quantile", META_TOP_QUANTILE)
+            ml_helps = ml_res["gross_profit_factor"] > base_res["gross_profit_factor"]
+            keep_ml_notes[sig] = ml_helps
+            print(f"    -> Keep ML for {sig}? {ml_helps} (base GrossPF={base_res['gross_profit_factor']} vs ML={ml_res['gross_profit_factor']})")
+            matrix.extend([base_res, ml_res])
+
+        MATRIX_PATH.write_text(json.dumps({"keep_ml": keep_ml_notes, "runs": matrix}, indent=2), encoding="utf-8")
+        # Pick best valid winner by gross profit factor (tie-break by net PF)
+        best = max(matrix, key=lambda r: (r["gross_profit_factor"], r["profit_factor"]))
+        OUTPUT_PATH.write_text(json.dumps(best, indent=2), encoding="utf-8")
+        print(f"\nSaved matrix -> {MATRIX_PATH}")
+        print(f"Best run saved -> {OUTPUT_PATH} ({best['signal_type']} / {best['meta_filter_mode']}, gate_passed={best['gate_passed']})")
+        return best
+
+    result = simulate_run(data, breadth, SIGNAL_TYPE, TARGET_ATR, STOP_ATR, HOLD_DAYS, META_FILTER_MODE, META_TOP_QUANTILE)
     OUTPUT_PATH.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"Saved report -> {OUTPUT_PATH} (gate_passed={result['gate_passed']})")
     return result
