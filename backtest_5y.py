@@ -6,7 +6,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Set, Tuple
 from urllib.parse import quote
 
 import numpy as np
@@ -23,19 +23,23 @@ CSV_PATH = os.getenv("KRONOS_UNIVERSE_CSV", "data/ind_niftymidcap150list.csv")
 EXCLUDED_ISINS_PATH = Path(os.getenv("KRONOS_EXCLUDED_ISINS", "data/excluded_isins.txt"))
 
 INITIAL_CAPITAL = 5_000_000.0        # ₹50,00,000 (₹50 Lac)
-RISK_PER_TRADE_PCT = 0.01            # 1.0% NAV risk per trade
+BASE_RISK_PER_TRADE_PCT = 0.01       # 1.0% base NAV risk per trade
 MAX_POSITIONS = 8                    # Max concurrent open trades
 MAX_PER_SECTOR = 2                   # Sector concentration cap
-SLIPPAGE_AND_COST_PCT = 0.0018       # ~0.18% round-trip friction
+COOLDOWN_DAYS = int(os.getenv("KRONOS_COOLDOWN_DAYS", "12"))
+MIN_BREADTH_PCT = float(os.getenv("KRONOS_MIN_BREADTH", "0.50"))  # >=50% above 100-DMA
+
+SLIPPAGE_AND_COST_PCT = 0.0018       # ~0.18% round-trip STT/brokerage/impact
+ANNUAL_MARGIN_RATE = float(os.getenv("KRONOS_MARGIN_RATE", "0.095"))  # 9.5% annualized on leveraged slice
 
 META_FILTER_MODE = os.getenv("KRONOS_META_MODE", "quantile").lower()  # threshold | quantile | none
-META_PROB_THRESHOLD = float(os.getenv("KRONOS_META_THRESHOLD", "0.50"))
+META_PROB_THRESHOLD = float(os.getenv("KRONOS_META_THRESHOLD", "0.52"))
 META_TOP_QUANTILE = float(os.getenv("KRONOS_META_QUANTILE", "0.80"))    # top 20% default
 
 TARGET_ATR = float(os.getenv("KRONOS_TARGET_ATR", "1.5"))
 STOP_ATR = float(os.getenv("KRONOS_STOP_ATR", "1.0"))
 HOLD_DAYS = int(os.getenv("KRONOS_HOLD_DAYS", "10"))
-GRID_SEARCH = os.getenv("KRONOS_GRID_SEARCH", "0").lower() in ("1", "true", "yes")
+RUN_ABLATION = os.getenv("KRONOS_ABLATION", "0").lower() in ("1", "true", "yes")
 
 MIN_ADV_INR = 150_000_000.0
 OUTPUT_PATH = Path(os.getenv("KRONOS_BACKTEST_OUT", "static/backtest_5y.json"))
@@ -44,12 +48,7 @@ MAX_WORKERS = 6
 UPSTOX_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN", "")
 UPSTOX_NSE_MASTER_URL = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 
-BARRIER_GRID: List[Tuple[float, float, int]] = [
-    (1.5, 1.0, 10),
-    (2.0, 1.0, 12),
-    (1.8, 1.2, 15),
-    (2.5, 1.5, 15),
-]
+FEATURES = ["ret_20d", "ret_60d", "rvol_20", "vol_20", "vol_pct_rank", "dist_sma100"]
 
 
 # ── 1. Upstox NSE Instrument Master Lookup ────────────────────────────────────
@@ -172,12 +171,20 @@ def load_universe_data() -> Dict[str, pd.DataFrame]:
     return data
 
 
-# ── 3. Features + Primary Signal + Triple-Barrier Labeling ────────────────────
-FEATURES = ["ret_20d", "ret_60d", "rvol_20", "vol_20", "vol_pct_rank", "dist_sma100"]
+# ── 3. Market Breadth Regime Series (Fraction Above 100-DMA) ──────────────────
+def build_breadth_series(data: Dict[str, pd.DataFrame]) -> pd.Series:
+    above_flags: Dict[str, pd.Series] = {}
+    for key, df in data.items():
+        sma100 = df["close"].rolling(100).mean()
+        above_flags[key] = (df["close"] > sma100).astype(float)
+    breadth_df = pd.DataFrame(above_flags).sort_index()
+    return breadth_df.mean(axis=1, skipna=True).fillna(0.0)
 
 
+# ── 4. Features + Primary Signal + Triple-Barrier Labeling ────────────────────
 def build_signals_and_labels(
     df: pd.DataFrame,
+    breadth: pd.Series,
     target_atr: float,
     stop_atr: float,
     hold_days: int,
@@ -202,8 +209,13 @@ def build_signals_and_labels(
     out["vol_20"] = out["close"].pct_change().rolling(20).std() * np.sqrt(252)
     out["vol_pct_rank"] = out["vol_20"].rolling(252, min_periods=60).rank(pct=True)
     out["dist_sma100"] = (out["close"] / out["sma_100"].replace(0, np.nan)) - 1.0
+    out["breadth_100"] = breadth.reindex(out.index).ffill().fillna(0.0)
 
-    regime_ok = (out["close"] > out["sma_100"]) & (out["vol_pct_rank"] < 0.85)
+    regime_ok = (
+        (out["close"] > out["sma_100"])
+        & (out["vol_pct_rank"] < 0.85)
+        & (out["breadth_100"] >= MIN_BREADTH_PCT)
+    )
     out["primary_signal"] = (regime_ok & (out["close"] > out["high_20"])).astype(int)
 
     opens = out["open"].values
@@ -215,7 +227,8 @@ def build_signals_and_labels(
     n = len(out)
 
     meta_label = np.full(n, np.nan)
-    trade_ret = np.full(n, np.nan)
+    gross_ret = np.full(n, np.nan)
+    net_ret = np.full(n, np.nan)
     exit_offset = np.full(n, 0)
 
     for i in range(n - hold_days - 1):
@@ -244,36 +257,51 @@ def build_signals_and_labels(
                 days_held = j - entry_idx + 1
                 break
 
-        net_r = (exit_px - entry_px) / entry_px - SLIPPAGE_AND_COST_PCT
-        meta_label[i] = 1 if (outcome == 1 and net_r > 0) else 0
-        trade_ret[i] = net_r
+        g_ret = (exit_px - entry_px) / entry_px
+        margin_drag = (ANNUAL_MARGIN_RATE * (days_held / 365.0)) * 0.5
+        n_ret = g_ret - SLIPPAGE_AND_COST_PCT - margin_drag
+
+        gross_ret[i] = g_ret
+        net_ret[i] = n_ret
+        meta_label[i] = 1 if (outcome == 1 and n_ret > 0) else 0
         exit_offset[i] = days_held
 
     out["meta_label"] = meta_label
-    out["trade_ret"] = trade_ret
+    out["gross_ret"] = gross_ret
+    out["net_ret"] = net_ret
     out["exit_offset"] = exit_offset
     return out
 
 
-# ── 4. Walk-Forward Meta-Labeling + Sector-Capped Portfolio Simulation ───────
-def simulate_barrier(
+# ── 5. Walk-Forward Meta-Labeling + Cooldown + Risk-Scaled Portfolio Sim ─────
+def risk_scale_for_nav(nav: float) -> float:
+    if nav < 88.0:
+        return BASE_RISK_PER_TRADE_PCT * 0.25
+    if nav < 92.0:
+        return BASE_RISK_PER_TRADE_PCT * 0.50
+    return BASE_RISK_PER_TRADE_PCT
+
+
+def simulate_run(
     data: Dict[str, pd.DataFrame],
+    breadth: pd.Series,
     target_atr: float,
     stop_atr: float,
     hold_days: int,
     filter_mode: str,
+    quantile_cutoff: float,
     verbose: bool = True,
 ) -> Dict:
     frames: List[pd.DataFrame] = []
     for _, df in data.items():
-        feat_df = build_signals_and_labels(df, target_atr, stop_atr, hold_days)
+        feat_df = build_signals_and_labels(df, breadth, target_atr, stop_atr, hold_days)
         sig_df = feat_df[feat_df["primary_signal"] == 1].dropna(subset=FEATURES + ["meta_label"]).copy()
         if not sig_df.empty:
             sig_df["signal_date"] = sig_df.index
             frames.append(sig_df)
 
     if not frames:
-        raise RuntimeError("No valid breakout signals found.")
+        raise RuntimeError("No valid breakout signals found under breadth/regime gate.")
 
     all_signals = pd.concat(frames).sort_values("signal_date").reset_index(drop=True)
     all_signals["year"] = all_signals["signal_date"].dt.year
@@ -311,22 +339,25 @@ def simulate_barrier(
         q_cut = 0.0
         oos["passes_meta"] = True
     elif filter_mode == "quantile":
-        q_cut = float(np.quantile(oos["meta_prob"], META_TOP_QUANTILE))
+        q_cut = float(np.quantile(oos["meta_prob"], quantile_cutoff))
         oos["passes_meta"] = oos["meta_prob"] >= q_cut
     else:
         q_cut = META_PROB_THRESHOLD
         oos["passes_meta"] = oos["meta_prob"] >= META_PROB_THRESHOLD
 
-    # Rank same-day candidates so leaders take scarce slots
     oos["rank_score"] = oos["meta_prob"] * 0.7 + oos["ret_60d"].clip(-0.5, 1.5) * 0.3
     oos = oos.sort_values(["signal_date", "rank_score"], ascending=[True, False])
 
     equity = INITIAL_CAPITAL
     peak_equity = equity
     max_dd = 0.0
-    nav_series: List[Dict] = []
+    gross_pnl_total = 0.0
+    friction_total = 0.0
+
+    daily_nav: Dict[str, Dict] = {}
     closed_trades: List[Dict] = []
-    active_positions: List[Tuple[pd.Timestamp, str]] = []  # (exit_date, sector)
+    active_positions: List[Tuple[pd.Timestamp, str]] = []
+    last_entry_by_isin: Dict[str, pd.Timestamp] = {}
 
     for _, row in oos.iterrows():
         sig_date = row["signal_date"]
@@ -335,41 +366,58 @@ def simulate_barrier(
         if not bool(row["passes_meta"]) or len(active_positions) >= MAX_POSITIONS:
             continue
 
-        sector = str(row.get("sector") or "UNKNOWN")
-        sector_count = sum(1 for (_, sec) in active_positions if sec == sector)
-        if sector_count >= MAX_PER_SECTOR:
+        isin = str(row["isin"])
+        prev_dt = last_entry_by_isin.get(isin)
+        if prev_dt is not None and (sig_date - prev_dt).days < COOLDOWN_DAYS:
             continue
 
+        sector = str(row.get("sector") or "UNKNOWN")
+        if sum(1 for (_, sec) in active_positions if sec == sector) >= MAX_PER_SECTOR:
+            continue
+
+        nav_now = (equity / INITIAL_CAPITAL) * 100.0
+        risk_pct = risk_scale_for_nav(nav_now)
         stop_pct = max(0.015, stop_atr * row["atr_14"] / max(0.01, row["close"]))
-        alloc = min(equity / MAX_POSITIONS, equity * RISK_PER_TRADE_PCT / stop_pct)
-        pnl = alloc * float(row["trade_ret"])
-        equity = max(0.0, equity + pnl)
+        alloc = min(equity / MAX_POSITIONS, equity * risk_pct / stop_pct)
+
+        g_pnl = alloc * float(row["gross_ret"])
+        n_pnl = alloc * float(row["net_ret"])
+        drag = g_pnl - n_pnl
+
+        gross_pnl_total += g_pnl
+        friction_total += drag
+        equity = max(0.0, equity + n_pnl)
         peak_equity = max(peak_equity, equity)
         dd = (equity / peak_equity) - 1.0 if peak_equity > 0 else 0.0
         max_dd = min(max_dd, dd)
 
         exit_dt = sig_date + pd.Timedelta(days=int(row["exit_offset"]))
         active_positions.append((exit_dt, sector))
+        last_entry_by_isin[isin] = sig_date
 
-        nav = (equity / INITIAL_CAPITAL) * 100.0
-        nav_series.append({
-            "date": sig_date.strftime("%Y-%m-%d"),
+        nav_after = (equity / INITIAL_CAPITAL) * 100.0
+        day_str = sig_date.strftime("%Y-%m-%d")
+        daily_nav[day_str] = {
+            "date": day_str,
             "equity": round(equity, 2),
-            "nav": round(nav, 4),
+            "nav": round(nav_after, 4),
             "drawdown_pct": round(dd * 100, 2),
-        })
+        }
+
         closed_trades.append({
-            "date": sig_date.strftime("%Y-%m-%d"),
+            "date": day_str,
             "symbol": row["symbol"],
-            "isin": row["isin"],
+            "isin": isin,
             "sector": sector,
             "meta_prob": round(float(row["meta_prob"]), 3),
+            "risk_pct": round(risk_pct * 100, 2),
             "alloc": round(alloc, 2),
-            "ret_pct": round(float(row["trade_ret"]) * 100, 2),
-            "pnl": round(pnl, 2),
-            "nav_after": round(nav, 4),
+            "ret_pct": round(float(row["net_ret"]) * 100, 2),
+            "pnl": round(n_pnl, 2),
+            "nav_after": round(nav_after, 4),
         })
 
+    nav_series = [daily_nav[k] for k in sorted(daily_nav.keys())]
     pnls = np.array([t["pnl"] for t in closed_trades], dtype=float) if closed_trades else np.array([0.0])
     gross_wins = float(pnls[pnls > 0].sum())
     gross_losses = float(abs(pnls[pnls < 0].sum()))
@@ -380,19 +428,28 @@ def simulate_barrier(
     num_years = max(0.5, (pd.Timestamp(END_DATE) - pd.Timestamp(f"{oos_start_year}-01-01")).days / 365.25)
     cagr = ((max(1.0, equity) / INITIAL_CAPITAL) ** (1.0 / num_years) - 1.0) * 100.0
     max_dd_pct = round(max_dd * 100, 2)
+    final_nav = round((equity / INITIAL_CAPITAL) * 100.0, 4)
 
-    gate_passed = (profit_factor >= 1.30) and (max_dd_pct >= -18.0) and (len(closed_trades) >= 150)
+    gate_passed = (profit_factor >= 1.30) and (max_dd_pct >= -18.0) and (len(closed_trades) >= 150) and (final_nav > 100.0)
 
     result = {
         "period": f"{START_DATE} to {END_DATE} (OOS from {oos_start_year})",
         "universe_csv": CSV_PATH,
         "barrier": {"target_atr": target_atr, "stop_atr": stop_atr, "hold_days": hold_days},
+        "guards": {
+            "cooldown_days": COOLDOWN_DAYS,
+            "min_breadth_100dma": MIN_BREADTH_PCT,
+            "max_per_sector": MAX_PER_SECTOR,
+            "drawdown_scaling": "NAV<92->0.5%, NAV<88->0.25%",
+        },
         "meta_filter_mode": filter_mode,
         "meta_cutoff_used": round(q_cut, 4),
         "gate_passed": gate_passed,
         "initial_capital": INITIAL_CAPITAL,
         "final_equity": round(equity, 2),
-        "final_nav": round((equity / INITIAL_CAPITAL) * 100.0, 4),
+        "final_nav": final_nav,
+        "gross_pnl_inr": round(gross_pnl_total, 2),
+        "friction_and_financing_inr": round(friction_total, 2),
         "cagr_pct": round(cagr, 2),
         "max_drawdown_pct": max_dd_pct,
         "win_rate_pct": round(win_rate, 2),
@@ -406,26 +463,41 @@ def simulate_barrier(
 
     if verbose:
         print(
-            f"  [{filter_mode:8s} T={target_atr}/S={stop_atr}/H={hold_days}d] "
-            f"NAV={result['final_nav']:.2f} CAGR={result['cagr_pct']}% "
-            f"MaxDD={result['max_drawdown_pct']}% WR={result['win_rate_pct']}% "
-            f"PF={result['profit_factor']} Trades={result['trades_taken']} Gate={gate_passed}"
+            f"  [{filter_mode:9s} q={quantile_cutoff:.2f} T={target_atr}/S={stop_atr}/H={hold_days}d] "
+            f"NAV={final_nav:.2f} CAGR={result['cagr_pct']}% MaxDD={max_dd_pct}% "
+            f"WR={result['win_rate_pct']}% PF={profit_factor} Trades={len(closed_trades)} Gate={gate_passed}"
         )
     return result
 
 
 def run_backtest(data: Dict[str, pd.DataFrame]) -> Dict:
-    if GRID_SEARCH:
-        print("\n── Barrier & Meta-Filter Calibration Matrix ──")
-        candidates: List[Dict] = []
-        for t_atr, s_atr, h_days in BARRIER_GRID:
-            for mode in ("none", "quantile"):
-                candidates.append(simulate_barrier(data, t_atr, s_atr, h_days, mode))
-        best = max(candidates, key=lambda r: (r["profit_factor"], -abs(r["max_drawdown_pct"])))
-        result = best
-    else:
-        result = simulate_barrier(data, TARGET_ATR, STOP_ATR, HOLD_DAYS, META_FILTER_MODE)
+    breadth = build_breadth_series(data)
 
+    if RUN_ABLATION:
+        print("\n── Ablation Comparison (Same Breadth + Cooldown Guards) ──")
+        variants = [
+            ("none", 0.0),
+            ("quantile", 0.80),
+            ("quantile", 0.90),
+        ]
+        results = [
+            simulate_run(data, breadth, TARGET_ATR, STOP_ATR, HOLD_DAYS, mode, q)
+            for mode, q in variants
+        ]
+        ablation_path = OUTPUT_PATH.parent / "backtest_5y_ablation.json"
+        ablation_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"Saved ablation report -> {ablation_path}")
+        return results[-1]
+
+    result = simulate_run(
+        data,
+        breadth,
+        TARGET_ATR,
+        STOP_ATR,
+        HOLD_DAYS,
+        META_FILTER_MODE,
+        META_TOP_QUANTILE,
+    )
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(f"Saved report -> {OUTPUT_PATH} (gate_passed={result['gate_passed']})")
