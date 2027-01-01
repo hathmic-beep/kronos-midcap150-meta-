@@ -1,0 +1,33 @@
+{
+  "period": "2022-01-01 to 2027-01-01 (OOS from 2024)",
+  "universe_csv": "data/ind_niftymidcap150list.csv",
+  "initial_capital": 5000000.0,
+  "final_equity": 4975351.59,
+  "final_nav": 99.507,
+  "cagr_pct": -0.16,
+  "max_drawdown_pct": -0.49,
+  "win_rate_pct": 0.0,
+  "profit_factor": 0.0,
+  "total_oos_signals": 3414,
+  "trades_taken": 1,
+  "nav_series": [
+    {
+      "date": "2024-12-11",
+      "equity": 4975351.59,
+      "nav": 99.507,
+      "drawdown_pct": -0.49
+    }
+  ],
+  "trades": [
+    {
+      "date": "2024-12-11",
+      "symbol": "VOLTAS",
+      "isin": "INE226A01021",
+      "meta_prob": 0.585,
+      "alloc": 625000.0,
+      "ret_pct": -3.94,
+      "pnl": -24648.41,
+      "nav_after": 99.507
+    }
+  ]
+}
