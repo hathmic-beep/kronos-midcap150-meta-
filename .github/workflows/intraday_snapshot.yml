@@ -1,0 +1,38 @@
+name: KronOS Intraday Status Snapshot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/15 3-10 * * 1-5"   # Every 15m during IST market hours (UTC)
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: intraday-snapshot
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: |
+          python -c '
+          import json, datetime, pathlib
+          p = pathlib.Path("static/status.json")
+          p.parent.mkdir(exist_ok=True)
+          p.write_text(json.dumps({
+              "checked_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "capital_inr": 5000000,
+              "nav_base": 100.0,
+              "universe": "kronos_midcap150"
+          }, indent=2))
+          '
+      - run: |
+          git config user.name "kronos-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add static/status.json
+          git diff --staged --quiet || { git commit -m "chore: intraday heartbeat"; git pull --rebase origin main && git push; }
